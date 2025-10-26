@@ -1,0 +1,949 @@
+import React, { useState, useEffect, useCallback, useMemo } from 'react';
+import { initializeApp } from 'firebase/app';
+import { 
+  getAuth, signInAnonymously, signInWithCustomToken, createUserWithEmailAndPassword, 
+  signInWithEmailAndPassword, onAuthStateChanged, signOut 
+} from 'firebase/auth';
+import { 
+  getFirestore, doc, setDoc, getDoc
+} from 'firebase/firestore';
+import { Sun, Moon, LogOut } from 'lucide-react'; // Added icons for mode toggle
+
+// --- Global Firebase Configuration ---
+// MANDATORY: These variables are provided by the canvas environment.
+const firebaseConfig = typeof __firebase_config !== 'undefined' ? JSON.parse(__firebase_config) : {};
+const initialAuthToken = typeof __initial_auth_token !== 'undefined' ? __initial_auth_token : null;
+const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
+
+// Initialize Firebase App and Services (outside component to avoid re-init)
+let app;
+let auth;
+let db;
+
+if (Object.keys(firebaseConfig).length > 0) {
+    try {
+        app = initializeApp(firebaseConfig);
+        auth = getAuth(app);
+        db = getFirestore(app);
+        // setLogLevel('debug'); // Uncomment for detailed debug logs
+    } catch (e) {
+        console.error("Firebase Initialization Error:", e);
+    }
+}
+
+// --- Helper Components for Styling ---
+
+/** Custom Button Component with Primary Styling */
+const Button = ({ children, onClick, disabled = false, primary = true, className = '', color = 'indigo' }) => {
+  const baseStyle = "w-full py-3 px-6 rounded-lg font-semibold transition duration-200 ease-in-out transform focus:outline-none focus:ring-4 disabled:opacity-50 disabled:cursor-not-allowed";
+  
+  let primaryStyle;
+  if (color === 'indigo') {
+    primaryStyle = "bg-indigo-600 text-white hover:bg-indigo-700 shadow-lg shadow-indigo-500/50 focus:ring-indigo-300 dark:bg-indigo-500 dark:hover:bg-indigo-600 dark:shadow-indigo-800/50";
+  } else if (color === 'green') {
+    primaryStyle = "bg-green-600 text-white hover:bg-green-700 shadow-lg shadow-green-500/50 focus:ring-green-300 dark:bg-green-500 dark:hover:bg-green-600 dark:shadow-green-800/50";
+  } else if (color === 'amber') {
+    primaryStyle = "bg-amber-600 text-white hover:bg-amber-700 shadow-lg shadow-amber-500/50 focus:ring-amber-300 dark:bg-amber-500 dark:hover:bg-amber-600 dark:shadow-amber-800/50";
+  }
+
+  const secondaryStyle = "bg-gray-200 text-gray-800 hover:bg-gray-300 focus:ring-gray-400 dark:bg-gray-700 dark:text-gray-200 dark:hover:bg-gray-600";
+  
+  const finalStyle = primary ? primaryStyle : secondaryStyle;
+
+  return (
+    <button
+      onClick={onClick}
+      disabled={disabled}
+      className={`${baseStyle} ${finalStyle} ${className}`}
+    >
+      {children}
+    </button>
+  );
+};
+
+/** Custom Input Field Component with Focus Styling */
+const InputField = ({ label, type = 'text', value, onChange, placeholder, required = false, className = '' }) => (
+  <div className={`mb-4 ${className}`}>
+    <label className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1">{label}</label>
+    <input
+      type={type}
+      value={value}
+      onChange={onChange}
+      placeholder={placeholder}
+      required={required}
+      className="w-full px-4 py-3 border border-gray-300 rounded-lg shadow-sm focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500 transition duration-150 dark:bg-gray-700 dark:border-gray-600 dark:text-gray-100"
+    />
+  </div>
+);
+
+/** Custom Select Field */
+const SelectField = ({ label, value, onChange, options, required = false }) => (
+  <div className="mb-4">
+    <label className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1">{label}</label>
+    <select
+      value={value}
+      onChange={onChange}
+      required={required}
+      className="w-full px-4 py-3 border border-gray-300 rounded-lg shadow-sm focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500 transition duration-150 bg-white dark:bg-gray-700 dark:border-gray-600 dark:text-gray-100"
+    >
+      {options.map((opt, index) => (
+        <option key={index} value={opt.value}>{opt.label}</option>
+      ))}
+    </select>
+  </div>
+);
+
+/** Custom Checkbox Field */
+const CheckboxField = ({ label, checked, onChange, required=false, accentColor = 'indigo' }) => (
+  <div className="flex items-start mb-4">
+    <div className="flex items-center h-5">
+      <input
+        type="checkbox"
+        checked={checked}
+        onChange={onChange}
+        required={required}
+        className={`focus:ring-${accentColor}-500 h-4 w-4 text-${accentColor}-600 border-gray-300 rounded dark:border-gray-500 dark:bg-gray-700`}
+      />
+    </div>
+    <div className="ml-3 text-sm">
+      <label className="font-medium text-gray-700 dark:text-gray-300">{label}</label>
+    </div>
+  </div>
+);
+
+/** Simple Message Modal */
+const MessageModal = ({ message, onClose }) => {
+  if (!message) return null;
+  return (
+    <div className="fixed inset-0 bg-gray-600 bg-opacity-75 flex items-center justify-center p-4 z-50">
+      <div className="bg-white dark:bg-gray-800 rounded-xl p-8 shadow-2xl max-w-sm w-full">
+        <h3 className="text-xl font-bold text-indigo-600 dark:text-indigo-400 mb-4">Notification</h3>
+        <p className="text-gray-700 dark:text-gray-300 mb-6">{message}</p>
+        <Button onClick={onClose}>Close</Button>
+      </div>
+    </div>
+  );
+};
+
+const Header = ({ title, subtitle }) => (
+    <div className="mb-8 text-center">
+      <h1 className="text-3xl font-extrabold text-gray-900 dark:text-white">{title}</h1>
+      <p className="mt-2 text-sm text-gray-500 dark:text-gray-400">{subtitle}</p>
+    </div>
+);
+
+// --- Firestore Helper Functions ---
+
+const getUserDocRef = (userId) => {
+    const userIdSafe = userId || 'unknown-user';
+    // Private data path for a specific user: /artifacts/{appId}/users/{userId}/user_data/profile
+    return doc(db, 'artifacts', appId, 'users', userIdSafe, 'user_data', 'profile');
+}
+
+/**
+ * Creates or updates the user profile document in Firestore.
+ */
+const saveUserProfile = async (userId, profileData) => {
+    if (!db || !userId) return;
+    try {
+        await setDoc(getUserDocRef(userId), { 
+            userId, 
+            role: profileData.role || 'customer',
+            createdAt: new Date().toISOString(),
+            ...profileData 
+        }, { merge: true });
+    } catch (error) {
+        console.error("Error saving user profile:", error);
+    }
+}
+
+/**
+ * Fetches the user profile document from Firestore.
+ */
+const fetchUserProfile = async (userId) => {
+    if (!db || !userId) return null;
+    try {
+        const docSnap = await getDoc(getUserDocRef(userId));
+        if (docSnap.exists()) {
+            return docSnap.data();
+        }
+    } catch (e) {
+        console.error("Failed to fetch user profile:", e);
+    }
+    return null;
+};
+
+
+// --- Sign Up Forms (Modular Components) ---
+
+/** Form for basic customer sign up */
+const CustomerSignUpForm = ({ signUpData, setSignUpData, onContinue, loading }) => {
+    const { firstName, lastName, phone, email, password, confirmPassword, dob, agreedToTerms } = signUpData;
+
+    const isFormValid = useMemo(() => {
+      return (
+        firstName &&
+        lastName &&
+        phone &&
+        email &&
+        password &&
+        confirmPassword &&
+        dob && 
+        password === confirmPassword &&
+        agreedToTerms
+      );
+    }, [firstName, lastName, phone, email, password, confirmPassword, dob, agreedToTerms]);
+
+    const handleChange = (field, value) => setSignUpData(d => ({ ...d, [field]: value }));
+
+    return (
+        <>
+            <Header title="Customer Sign Up" subtitle="Find the perfect property for you." />
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-x-4">
+                <InputField label="First Name" value={firstName} onChange={(e) => handleChange('firstName', e.target.value)} required />
+                <InputField label="Last Name" value={lastName} onChange={(e) => handleChange('lastName', e.target.value)} required />
+            </div>
+            <InputField label="Email Address" type="email" value={email} onChange={(e) => handleChange('email', e.target.value)} placeholder="you@example.com" required />
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-x-4">
+                <InputField label="Phone Number" type="tel" value={phone} onChange={(e) => handleChange('phone', e.target.value)} placeholder="(555) 123-4567" required />
+                <InputField label="Date of Birth" type="date" value={dob} onChange={(e) => handleChange('dob', e.target.value)} required />
+            </div>
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-x-4">
+                <InputField label="Password" type="password" value={password} onChange={(e) => handleChange('password', e.target.value)} placeholder="••••••••" required />
+                <InputField label="Confirm Password" type="password" value={confirmPassword} onChange={(e) => handleChange('confirmPassword', e.target.value)} placeholder="••••••••" required />
+            </div>
+            {password && confirmPassword && password !== confirmPassword && (
+                <p className="text-sm text-red-500 mt-[-10px] mb-4">Passwords do not match.</p>
+            )}
+            <CheckboxField
+                label={
+                    <>I agree to the <span className="text-indigo-600 hover:text-indigo-500 cursor-pointer">Terms & Conditions</span></>
+                }
+                checked={agreedToTerms}
+                onChange={(e) => handleChange('agreedToTerms', e.target.checked)}
+                required
+            />
+            <div className="mt-6">
+                <Button onClick={onContinue} disabled={loading || !isFormValid} color="indigo">
+                    {loading ? 'Processing...' : 'Complete Registration'}
+                </Button>
+            </div>
+        </>
+    );
+};
+
+/** Form for Owner Sign Up (UPDATED with Name fields and DOB placement) */
+const OwnerSignUpForm = ({ signUpData, setSignUpData, onContinue, loading, onBack }) => {
+    const {
+        firstName, lastName, // ADDED: Full Name
+        dob, // NEW PLACEMENT
+        propertyType, lookingTo, phone, email, password, confirmPassword,
+        country, state, city, agreedToTerms
+    } = signUpData;
+
+    const propertyOptions = [
+      { label: 'Select Property Type', value: '' },
+      { label: 'Residential', value: 'residential' },
+      { label: 'Commercial', value: 'commercial' }
+    ];
+    const lookingToOptions = [
+      { label: 'Select Goal', value: '' },
+      { label: 'Rent', value: 'rent' },
+      { label: 'Sell', value: 'sell' },
+      { label: 'PG/Co-Living', value: 'co-living' }
+    ];
+
+    const isFormValid = useMemo(() => {
+      return (
+        firstName && // VALIDATION ADDED
+        lastName && // VALIDATION ADDED
+        dob && 
+        propertyType && lookingTo && phone && email && password && confirmPassword &&
+        password === confirmPassword && country && state && city && agreedToTerms
+      );
+    }, [firstName, lastName, dob, propertyType, lookingTo, phone, email, password, confirmPassword, country, state, city, agreedToTerms]);
+
+    const handleChange = (field, value) => setSignUpData(d => ({ ...d, [field]: value }));
+    const handleNext = () => onContinue('otp');
+
+    return (
+        <>
+            <Header title="Owner Sign Up" subtitle="Register your property details to list." />
+            
+            {/* NEW: Full Name for Owner */}
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-x-4">
+                <InputField label="First Name" value={firstName} onChange={(e) => handleChange('firstName', e.target.value)} required />
+                <InputField label="Last Name" value={lastName} onChange={(e) => handleChange('lastName', e.target.value)} required />
+            </div>
+
+            {/* NEW PLACEMENT: DOB */}
+            <InputField label="Date of Birth" type="date" value={dob} onChange={(e) => handleChange('dob', e.target.value)} required className="max-w-xs mx-auto" />
+            
+            {/* Location (now below DOB) */}
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-x-4">
+                <InputField label="Country" value={country} onChange={(e) => handleChange('country', e.target.value)} required />
+                <InputField label="State" value={state} onChange={(e) => handleChange('state', e.target.value)} required />
+                <InputField label="City/Village" value={city} onChange={(e) => handleChange('city', e.target.value)} required />
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-x-4">
+                <SelectField label="Property Type" value={propertyType} onChange={(e) => handleChange('propertyType', e.target.value)} options={propertyOptions} required />
+                <SelectField label="Looking To" value={lookingTo} onChange={(e) => handleChange('lookingTo', e.target.value)} options={lookingToOptions} required />
+            </div>
+            
+            <InputField label="Phone Number" type="tel" value={phone} onChange={(e) => handleChange('phone', e.target.value)} placeholder="(555) 123-4567" required />
+            <InputField label="Email Address" type="email" value={email} onChange={(e) => handleChange('email', e.target.value)} placeholder="you@example.com" required />
+            
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-x-4">
+                <InputField label="Password" type="password" value={password} onChange={(e) => handleChange('password', e.target.value)} placeholder="••••••••" required />
+                <InputField label="Confirm Password" type="password" value={confirmPassword} onChange={(e) => handleChange('confirmPassword', e.target.value)} placeholder="••••••••" required />
+            </div>
+            {password && confirmPassword && password !== confirmPassword && (
+                <p className="text-sm text-red-500 mt-[-10px] mb-4">Passwords do not match.</p>
+            )}
+
+            <CheckboxField
+                label={
+                    <>I agree to the <span className="text-green-600 hover:text-green-500 cursor-pointer">Terms & Conditions</span></>
+                }
+                checked={agreedToTerms}
+                onChange={(e) => handleChange('agreedToTerms', e.target.checked)}
+                required
+                accentColor="green"
+            />
+            <div className="mt-6">
+                <Button onClick={handleNext} disabled={loading || !isFormValid} color="green">
+                    Continue (OTP Confirmation)
+                </Button>
+            </div>
+        </>
+    );
+};
+
+/** Form for Agent Sign Up (DOB required only for Individual) */
+const AgentSignUpForm = ({ signUpData, setSignUpData, onContinue, loading, onBack }) => {
+    const {
+        agentType, companyName, companyWebsite, registeringPersonName, 
+        phone, email, password, confirmPassword, agreedToTerms,
+        dob // Used only for 'individual' agentType
+    } = signUpData;
+
+    const isIndividual = agentType === 'individual';
+    const isFirm = agentType === 'firm';
+
+    const isFormValid = useMemo(() => {
+        if (!agentType || !phone || !email || !password || !confirmPassword || password !== confirmPassword || !agreedToTerms) {
+            return false;
+        }
+        if (isFirm && (!companyName || !registeringPersonName)) {
+            return false;
+        }
+        // Check DOB only if it is an Individual agent
+        if (isIndividual && !dob) { 
+            return false;
+        }
+        return true;
+    }, [agentType, companyName, registeringPersonName, phone, email, password, confirmPassword, agreedToTerms, isIndividual, dob]);
+
+    const handleChange = (field, value) => setSignUpData(d => ({ ...d, [field]: value }));
+    const handleNext = () => onContinue('otp');
+
+    return (
+        <>
+            <Header title="Agent Sign Up" subtitle="Join our network as a real estate professional." />
+            
+            {/* Agent Type Selection */}
+            <div className="mb-6">
+                <label className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-2">
+                    Creating account as
+                </label>
+                <div className="flex space-x-4">
+                    <button
+                        type="button"
+                        onClick={() => handleChange('agentType', 'firm')}
+                        className={`px-4 py-2 border rounded-full font-semibold transition ${isFirm ? 'bg-amber-600 text-white border-amber-600 dark:bg-amber-500 dark:border-amber-500' : 'bg-white text-gray-700 border-gray-300 hover:bg-amber-50 dark:bg-gray-800 dark:text-gray-200 dark:border-gray-600 dark:hover:bg-gray-700'}`}
+                    >
+                        Firm/Agency
+                    </button>
+                    <button
+                        type="button"
+                        onClick={() => handleChange('agentType', 'individual')}
+                        className={`px-4 py-2 border rounded-full font-semibold transition ${isIndividual ? 'bg-amber-600 text-white border-amber-600 dark:bg-amber-500 dark:border-amber-500' : 'bg-white text-gray-700 border-gray-300 hover:bg-amber-50 dark:bg-gray-800 dark:text-gray-200 dark:border-gray-600 dark:hover:bg-gray-700'}`}
+                    >
+                        Individual Agent
+                    </button>
+                </div>
+            </div>
+            
+            {/* Firm Details */}
+            {isFirm && (
+                <div className="bg-amber-50 dark:bg-amber-900/20 p-4 rounded-lg mb-4 border border-amber-200 dark:border-amber-700">
+                    <h4 className="font-bold text-amber-700 dark:text-amber-400 mb-2">Firm Details</h4>
+                    <InputField label="Company Name" value={companyName} onChange={(e) => handleChange('companyName', e.target.value)} required />
+                    <InputField label="Company Website (Optional)" value={companyWebsite} onChange={(e) => handleChange('companyWebsite', e.target.value)} />
+                    <InputField label="Registering Person's Name" value={registeringPersonName} onChange={(e) => handleChange('registeringPersonName', e.target.value)} required />
+                </div>
+            )}
+            
+            {/* Individual Details: DOB is required only for individual */}
+            {isIndividual && (
+                <div className="mb-4">
+                    <InputField label="Date of Birth" type="date" value={dob} onChange={(e) => handleChange('dob', e.target.value)} required />
+                </div>
+            )}
+
+            {/* General/Individual Details */}
+            <h4 className="font-bold text-gray-700 dark:text-gray-300 mb-2">{isFirm ? 'Contact Details' : 'Personal Details'}</h4>
+            <InputField label="Email Address" type="email" value={email} onChange={(e) => handleChange('email', e.target.value)} placeholder="you@example.com" required />
+            <InputField label="Phone Number" type="tel" value={phone} onChange={(e) => handleChange('phone', e.target.value)} placeholder="(555) 123-4567" required />
+            
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-x-4">
+                <InputField label="Password" type="password" value={password} onChange={(e) => handleChange('password', e.target.value)} placeholder="••••••••" required />
+                <InputField label="Confirm Password" type="password" value={confirmPassword} onChange={(e) => handleChange('confirmPassword', e.target.value)} placeholder="••••••••" required />
+            </div>
+            {password && confirmPassword && password !== confirmPassword && (
+                <p className="text-sm text-red-500 mt-[-10px] mb-4">Passwords do not match.</p>
+            )}
+
+            <CheckboxField
+                label={
+                    <>I agree to the <span className="text-amber-600 hover:text-amber-500 cursor-pointer">Terms & Conditions</span></>
+                }
+                checked={agreedToTerms}
+                onChange={(e) => handleChange('agreedToTerms', e.target.checked)}
+                required
+                accentColor="amber"
+            />
+            <div className="mt-6">
+                <Button onClick={handleNext} disabled={loading || !isFormValid} color="amber">
+                    Continue (OTP Confirmation)
+                </Button>
+            </div>
+        </>
+    );
+};
+
+/** Simulated OTP Confirmation Screen */
+const OTPConfirmationScreen = ({ signUpData, onCompleteRegistration, loading, onBack }) => {
+    const [phoneOTP, setPhoneOTP] = useState('');
+    const [emailOTP, setEmailOTP] = useState('');
+    const [isSimulatedValid, setIsSimulatedValid] = useState(false);
+
+    // Determine the color for the button based on the role signing up
+    const buttonColor = signUpData.role === 'customer' ? 'indigo' : signUpData.role === 'owner' ? 'green' : 'amber';
+
+    // Simulate validation instantly for a working demo
+    useEffect(() => {
+        if (phoneOTP.length === 4 && emailOTP.length === 4) {
+            setIsSimulatedValid(true);
+        } else {
+            setIsSimulatedValid(false);
+        }
+    }, [phoneOTP, emailOTP]);
+
+    return (
+        <>
+            <Header 
+                title="Verify Your Account" 
+                subtitle="A simulated 4-digit OTP has been sent to your Phone and Email." 
+            />
+            <div className="mb-6 p-4 bg-yellow-50 dark:bg-yellow-900/20 border border-yellow-200 dark:border-yellow-700 rounded-lg text-sm text-yellow-800 dark:text-yellow-400">
+                ⚠️ **DEMO ONLY:** Since real-time SMS/Email OTP cannot be sent, please enter **1234** for both fields to proceed.
+            </div>
+
+            <InputField 
+                label={`Phone OTP sent to ${signUpData.phone}`} 
+                type="text" 
+                value={phoneOTP} 
+                onChange={(e) => setPhoneOTP(e.target.value.replace(/[^0-9]/g, '').slice(0, 4))} 
+                placeholder="Enter 4-digit code (e.g., 1234)" 
+                required 
+                className="max-w-xs mx-auto"
+            />
+            <InputField 
+                label={`Email OTP sent to ${signUpData.email}`} 
+                type="text" 
+                value={emailOTP} 
+                onChange={(e) => setEmailOTP(e.target.value.replace(/[^0-9]/g, '').slice(0, 4))} 
+                placeholder="Enter 4-digit code (e.g., 1234)" 
+                required 
+                className="max-w-xs mx-auto"
+            />
+            
+            <div className="mt-8 space-y-4">
+                <Button 
+                    onClick={onCompleteRegistration} 
+                    disabled={loading || !isSimulatedValid || phoneOTP !== '1234' || emailOTP !== '1234'} // Enforce 1234 for demo
+                    color={buttonColor}
+                >
+                    {loading ? 'Completing Registration...' : 'Complete Registration'}
+                </Button>
+                <Button onClick={() => onBack('details')} primary={false} className="border border-gray-400 dark:border-gray-500">
+                    Go Back to Details
+                </Button>
+            </div>
+        </>
+    );
+};
+
+// --- Main App Component ---
+
+const App = () => {
+  const [user, setUser] = useState(null);
+  const [userProfile, setUserProfile] = useState(null);
+  const [loading, setLoading] = useState(true);
+  const [mode, setMode] = useState('login'); // 'login' or 'signup'
+  const [message, setMessage] = useState(null);
+  const [darkMode, setDarkMode] = useState(false); // NEW: Dark Mode State
+
+  // Sign Up State Management
+  const [signUpMode, setSignUpMode] = useState('customer'); // customer, owner, agent
+  const [signUpStep, setSignUpStep] = useState('details'); // 'details' or 'otp'
+
+  // Login State Management
+  const [loginTab, setLoginTab] = useState('customer'); // 'customer' or 'agent'
+  const [loginEmail, setLoginEmail] = useState('');
+  const [loginPassword, setLoginPassword] = useState('');
+
+  // Consolidated Sign Up Data
+  const [signUpData, setSignUpData] = useState({
+    // Basic fields (used by all)
+    email: '', password: '', confirmPassword: '', phone: '', agreedToTerms: false,
+    role: 'customer', // Master role: customer, owner, or agent
+    dob: '', // Used by Customer, Owner, and Individual Agent
+    // Customer/Owner fields (Owner now uses firstName/lastName too)
+    firstName: '', lastName: '', 
+    // Owner fields
+    propertyType: '', lookingTo: '', country: 'India', state: '', city: '',
+    // Agent fields
+    agentType: '', // individual or firm
+    companyName: '', companyWebsite: '', registeringPersonName: '',
+  });
+
+  // Effect for Firebase Authentication Setup and Role Fetching
+  useEffect(() => {
+    if (!auth) {
+        setLoading(false);
+        setMessage("Firebase is not configured. Authentication will be disabled.");
+        return;
+    }
+
+    const initializeAuth = async () => {
+        try {
+            if (initialAuthToken) {
+                await signInWithCustomToken(auth, initialAuthToken);
+            }
+        } catch (e) {
+            console.error("Custom token sign-in failed:", e);
+        }
+    };
+
+    const unsubscribe = onAuthStateChanged(auth, (currentUser) => {
+        setUser(currentUser);
+        setLoading(false);
+        
+        if (currentUser && currentUser.uid) {
+            const loadProfile = async () => {
+                let profileData = await fetchUserProfile(currentUser.uid);
+                
+                if (!profileData) {
+                    const defaultProfile = {
+                        email: currentUser.email || 'N/A',
+                        role: currentUser.isAnonymous ? 'guest' : 'customer'
+                    };
+                    await saveUserProfile(currentUser.uid, defaultProfile);
+                    profileData = defaultProfile;
+                }
+                
+                setUserProfile(profileData);
+            };
+            loadProfile();
+        } else {
+            setUserProfile(null);
+        }
+    });
+
+    initializeAuth();
+    return () => unsubscribe();
+  }, []);
+
+  // Handlers
+  const handleShowMessage = (msg) => setMessage(msg);
+  const handleCloseMessage = () => setMessage(null);
+  const toggleDarkMode = () => setDarkMode(prev => !prev);
+  
+  const isLoginValid = loginEmail && loginPassword;
+
+  const handleLogin = useCallback(async (intendedRole) => {
+    if (!isLoginValid || !auth) return;
+    setLoading(true);
+    try {
+      const userCredential = await signInWithEmailAndPassword(auth, loginEmail, loginPassword);
+      
+      // OPTIONAL: Check if the user's stored role matches the intended login tab
+      const profile = await fetchUserProfile(userCredential.user.uid);
+      if (profile && profile.role !== intendedRole && profile.role !== 'owner' && intendedRole === 'agent') {
+        // Simple check: If user logs into 'agent' tab but is a 'customer', warn them.
+        console.warn(`User is logging in as ${intendedRole} but has role ${profile.role}`);
+      }
+
+    } catch (error) {
+      console.error("Login Error:", error);
+      handleShowMessage(`Login failed: ${error.message}`);
+    } finally {
+      setLoading(false);
+    }
+  }, [loginEmail, loginPassword, isLoginValid]);
+
+  const handleCompleteRegistration = useCallback(async () => {
+    setLoading(true);
+    try {
+      const { email, password, role, dob, phone, firstName, lastName, ...profileDetails } = signUpData;
+      
+      // 1. Create Firebase Auth user
+      const userCredential = await createUserWithEmailAndPassword(auth, email, password);
+      
+      // 2. Filter and Save full profile data to Firestore
+      const profileDataToSave = { 
+          email, 
+          role,
+          phone,
+          // Common name fields for Customer and Owner
+          ...(role !== 'agent' && { firstName, lastName, dob }),
+          
+          // Only save relevant fields based on the role
+          ...(role === 'owner' && { 
+            firstName, lastName, dob, // Ensure these are saved for owner
+            propertyType: profileDetails.propertyType, 
+            lookingTo: profileDetails.lookingTo, 
+            country: profileDetails.country, 
+            state: profileDetails.state, 
+            city: profileDetails.city 
+          }),
+          ...(role === 'agent' && { 
+            agentType: profileDetails.agentType, 
+            companyName: profileDetails.companyName, 
+            companyWebsite: profileDetails.companyWebsite, 
+            registeringPersonName: profileDetails.registeringPersonName,
+            ...(profileDetails.agentType === 'individual' && { dob }), // DOB only for individual agent
+          }),
+      };
+      
+      await saveUserProfile(userCredential.user.uid, profileDataToSave);
+      
+      handleShowMessage("Account created successfully! Welcome.");
+      setSignUpStep('details'); // Reset step
+      setMode('login'); // Go back to login screen
+    } catch (error) {
+      console.error("Sign Up Error:", error);
+      handleShowMessage(`Sign Up failed: ${error.message}`);
+    } finally {
+      setLoading(false);
+    }
+  }, [signUpData]);
+
+  const handleGuestSignIn = useCallback(async () => {
+    if (!auth) return;
+    setLoading(true);
+    try {
+      await signInAnonymously(auth);
+      handleShowMessage("Signed in as Guest.");
+    } catch (error) {
+      console.error("Guest Sign In Error:", error);
+      handleShowMessage(`Guest sign in failed: ${error.message}`);
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  const handleLogout = useCallback(async () => {
+    if (!auth) return;
+    setLoading(true);
+    try {
+      await signOut(auth);
+      setUserProfile(null);
+    } catch (error) {
+      console.error("Logout Error:", error);
+      handleShowMessage(`Logout failed: ${error.message}`);
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  // --- UI Modes ---
+
+  const LoginMode = () => {
+    const isCustomerTab = loginTab === 'customer';
+    const loginButtonText = isCustomerTab ? 'Sign In as Customer' : 'Sign In as Agent/Owner';
+    const loginRole = isCustomerTab ? 'customer' : 'agent';
+    
+    // Style for the currently active tab button
+    const activeTabColor = isCustomerTab ? 'text-indigo-600 border-indigo-600 dark:text-indigo-400 dark:border-indigo-400' : 'text-amber-600 border-amber-600 dark:text-amber-400 dark:border-amber-400';
+    // Style for the primary login button
+    const loginBtnColor = isCustomerTab ? 'indigo' : 'amber';
+
+    const TabButton = ({ role, label }) => (
+        <button
+            onClick={() => {setLoginTab(role); setLoginEmail(''); setLoginPassword('');}}
+            className={`flex-1 py-3 text-lg font-bold border-b-4 transition-colors duration-200 
+                ${loginTab === role ? activeTabColor : 'text-gray-500 border-gray-200 hover:text-gray-700 dark:text-gray-400 dark:border-gray-700 dark:hover:text-gray-300'}`
+            }
+        >
+            {label}
+        </button>
+    );
+
+    return (
+        <div className="p-8 md:p-10">
+            <Header 
+                title="Welcome Back"
+                subtitle="Sign in to your account"
+            />
+
+            {/* Tabbed Interface */}
+            <div className="flex border-b border-gray-200 dark:border-gray-700 mb-8">
+                <TabButton role="customer" label="Customer" />
+                <TabButton role="agent" label="Agent/Owner" />
+            </div>
+
+            <InputField
+                label="Email Address"
+                type="email"
+                value={loginEmail}
+                onChange={(e) => setLoginEmail(e.target.value)}
+                placeholder="you@example.com"
+                required
+            />
+            <InputField
+                label="Password"
+                type="password"
+                value={loginPassword}
+                onChange={(e) => setLoginPassword(e.target.value)}
+                placeholder="••••••••"
+                required
+            />
+            
+            <div className="mt-6 space-y-4">
+                <Button 
+                    onClick={() => handleLogin(loginRole)} 
+                    disabled={loading || !isLoginValid}
+                    color={loginBtnColor}
+                >
+                    {loading ? 'Logging In...' : loginButtonText}
+                </Button>
+            </div>
+
+            <p className="mt-6 text-center text-sm text-gray-600 dark:text-gray-400">
+                Don't have an account?{' '}
+                <button 
+                  onClick={() => setMode('signup')}
+                  className="font-medium text-indigo-600 hover:text-indigo-500 transition duration-150 focus:outline-none dark:text-indigo-400 dark:hover:text-indigo-300"
+                >
+                  Sign Up
+                </button>
+            </p>
+            
+            <div className="relative mt-6">
+                <div className="absolute inset-0 flex items-center">
+                    <div className="w-full border-t border-gray-300 dark:border-gray-600"></div>
+                </div>
+                <div className="relative flex justify-center text-sm">
+                    <span className="px-2 bg-white dark:bg-gray-800 text-gray-500 dark:text-gray-400">Or continue as</span>
+                </div>
+            </div>
+            
+            <div className="mt-6">
+                <Button onClick={handleGuestSignIn} disabled={loading} primary={false} className="border border-gray-400 dark:border-gray-500">
+                    Sign In as Guest
+                </Button>
+            </div>
+        </div>
+    );
+  };
+
+  const SignUpMode = () => {
+    const handleRoleChange = (role) => {
+        setSignUpMode(role);
+        setSignUpData(d => ({ ...d, role: role }));
+        setSignUpStep('details'); // Always reset to details on role change
+    };
+
+    if (signUpStep === 'otp') {
+        return (
+            <div className="p-8 md:p-10">
+                <OTPConfirmationScreen 
+                    signUpData={signUpData}
+                    onCompleteRegistration={handleCompleteRegistration}
+                    loading={loading}
+                    onBack={() => setSignUpStep('details')}
+                />
+            </div>
+        );
+    }
+    
+    // Style buttons based on active role
+    const customerBtnClass = signUpMode === 'customer' ? 'bg-indigo-600 text-white border-indigo-600 dark:bg-indigo-500 dark:border-indigo-500' : 'bg-white text-gray-700 border-gray-300 hover:bg-indigo-50 dark:bg-gray-800 dark:text-gray-200 dark:border-gray-600 dark:hover:bg-gray-700';
+    const ownerBtnClass = signUpMode === 'owner' ? 'bg-green-600 text-white border-green-600 dark:bg-green-500 dark:border-green-500' : 'bg-white text-gray-700 border-gray-300 hover:bg-green-50 dark:bg-gray-800 dark:text-gray-200 dark:border-gray-600 dark:hover:bg-gray-700';
+    const agentBtnClass = signUpMode === 'agent' ? 'bg-amber-600 text-white border-amber-600 dark:bg-amber-500 dark:border-amber-500' : 'bg-white text-gray-700 border-gray-300 hover:bg-amber-50 dark:bg-gray-800 dark:text-gray-200 dark:border-gray-600 dark:hover:bg-gray-700';
+
+    return (
+      <div className="p-8 md:p-10">
+        <div className="mb-8">
+            <h2 className="text-xl font-bold text-gray-800 dark:text-white mb-4 text-center">I want to register as a:</h2>
+            <div className="flex justify-center space-x-4">
+                <button
+                    type="button"
+                    onClick={() => handleRoleChange('customer')}
+                    className={`px-4 py-2 border rounded-full font-semibold transition ${customerBtnClass}`}
+                >
+                    Customer
+                </button>
+                <button
+                    type="button"
+                    onClick={() => handleRoleChange('owner')}
+                    className={`px-4 py-2 border rounded-full font-semibold transition ${ownerBtnClass}`}
+                >
+                    Owner
+                </button>
+                <button
+                    type="button"
+                    onClick={() => handleRoleChange('agent')}
+                    className={`px-4 py-2 border rounded-full font-semibold transition ${agentBtnClass}`}
+                >
+                    Agent
+                </button>
+            </div>
+            <div className="w-full border-t border-gray-200 dark:border-gray-700 my-6"></div>
+        </div>
+        
+        {/* Render Form Based on Selected Role */}
+        {signUpMode === 'customer' && (
+            <CustomerSignUpForm 
+                signUpData={signUpData} 
+                setSignUpData={setSignUpData} 
+                onContinue={handleCompleteRegistration} // Customer is a single step
+                loading={loading} 
+            />
+        )}
+
+        {signUpMode === 'owner' && (
+            <OwnerSignUpForm 
+                signUpData={signUpData} 
+                setSignUpData={setSignUpData} 
+                onContinue={setSignUpStep} // Owner moves to OTP step
+                loading={loading} 
+            />
+        )}
+        
+        {signUpMode === 'agent' && (
+            <AgentSignUpForm 
+                signUpData={signUpData} 
+                setSignUpData={setSignUpData} 
+                onContinue={setSignUpStep} // Agent moves to OTP step
+                loading={loading} 
+            />
+        )}
+
+        <p className="mt-6 text-center text-sm text-gray-600 dark:text-gray-400">
+            Already have an account?{' '}
+            <button 
+            onClick={() => {setMode('login'); setSignUpStep('details')}}
+            className="font-medium text-indigo-600 hover:text-indigo-500 transition duration-150 focus:outline-none dark:text-indigo-400 dark:hover:text-indigo-300"
+            >
+            Sign In
+            </button>
+        </p>
+      </div>
+    );
+  };
+
+  const HomeScreen = () => {
+    const roleDisplay = userProfile ? userProfile.role.toUpperCase() : 'UNKNOWN';
+    const fullName = userProfile && (userProfile.firstName || userProfile.registeringPersonName)
+      ? `${userProfile.firstName || userProfile.registeringPersonName} ${userProfile.lastName || ''}`.trim()
+      : 'User';
+
+    const welcomeMessage = user.isAnonymous 
+        ? `Welcome, Guest User!`
+        : `Welcome, ${fullName}!`;
+
+    let roleColorClasses;
+    if (roleDisplay === 'AGENT') {
+        roleColorClasses = 'bg-amber-100 text-amber-700 dark:bg-amber-900/40 dark:text-amber-300'; // Using amber for orange
+    } else if (roleDisplay === 'OWNER') {
+        roleColorClasses = 'bg-green-100 text-green-700 dark:bg-green-900/40 dark:text-green-300';
+    } else if (roleDisplay === 'CUSTOMER') {
+        roleColorClasses = 'bg-indigo-100 text-indigo-700 dark:bg-indigo-900/40 dark:text-indigo-300';
+    } else {
+        roleColorClasses = 'bg-gray-100 text-gray-600 dark:bg-gray-700 dark:text-gray-300';
+    }
+
+    return (
+        <div className="p-8 md:p-10 text-center">
+            <h1 className="text-4xl font-extrabold text-indigo-600 dark:text-indigo-400 mb-4">{welcomeMessage}</h1>
+            <div className={`inline-block px-4 py-1 text-sm font-semibold rounded-full mb-6 ${roleColorClasses}`}>
+                {roleDisplay} ACCOUNT
+            </div>
+            
+            <p className="text-gray-600 dark:text-gray-400 mb-8">
+                Signed in as: <span className="font-semibold text-gray-800 dark:text-gray-200 break-all">{user.email || 'N/A'}</span>.
+            </p>
+            <p className="text-sm text-gray-500 dark:text-gray-500 mb-10">
+                Your User ID is: <code className="bg-gray-100 dark:bg-gray-700 p-1 rounded text-xs break-all">{user.uid}</code>
+            </p>
+            <div className="max-w-md mx-auto">
+                <h2 className="text-2xl font-bold text-gray-800 dark:text-white mb-4">What's Next?</h2>
+                <p className="text-gray-600 dark:text-gray-400 mb-6">
+                    We can now build features specific to your **{roleDisplay}** role.
+                </p>
+                <Button onClick={handleLogout} primary={false} className="border border-red-500 text-red-600 hover:bg-red-50 hover:text-red-700 dark:border-red-400 dark:text-red-400 dark:hover:bg-red-900/20">
+                    <LogOut className="inline-block w-4 h-4 mr-2" /> Log Out
+                </Button>
+            </div>
+        </div>
+    );
+  };
+
+  // --- Main Render Logic ---
+
+  if (loading || (user && !userProfile)) {
+    return (
+        <div className={`min-h-screen flex items-center justify-center p-4 ${darkMode ? 'dark bg-gray-900' : 'bg-gray-50'}`}>
+            <div className="flex items-center space-x-2 text-indigo-600 dark:text-indigo-400">
+                <svg className="animate-spin h-5 w-5" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24">
+                    <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4"></circle>
+                    <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path>
+                </svg>
+                <span>Loading Profile...</span>
+            </div>
+        </div>
+    );
+  }
+
+  // Renders the main content based on authentication state
+  return (
+    <div className={darkMode ? 'dark' : ''}>
+        <div className="min-h-screen flex items-center justify-center bg-gray-100 dark:bg-gray-900 p-4 relative">
+            
+            {/* Dark Mode Toggle */}
+            <button
+                onClick={toggleDarkMode}
+                className="absolute top-4 right-4 p-2 rounded-full text-gray-600 hover:text-indigo-600 bg-white dark:bg-gray-800 dark:text-gray-300 dark:hover:text-indigo-400 transition shadow-lg"
+                aria-label="Toggle Dark Mode"
+            >
+                {darkMode ? <Sun className="w-6 h-6" /> : <Moon className="w-6 h-6" />}
+            </button>
+
+            <div className={`
+                w-full max-w-lg bg-white dark:bg-gray-800 rounded-2xl shadow-2xl transition-all duration-300 ease-in-out
+                ${mode === 'signup' ? 'md:max-w-3xl' : 'md:max-w-md'}
+            `}>
+                {user ? <HomeScreen /> : (mode === 'login' ? <LoginMode /> : <SignUpMode />)}
+            </div>
+            <MessageModal message={message} onClose={handleCloseMessage} />
+        </div>
+    </div>
+  );
+};
+
+export default App;
